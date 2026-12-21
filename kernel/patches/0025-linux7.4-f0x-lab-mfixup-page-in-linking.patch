@@ -1,0 +1,714 @@
+# Page-in linking via mfixup() syscall (arXiv:2612.23814 — Ueyama & Shinagawa)
+# - Adds x86-64 syscall 473: int mfixup(struct mfixup_table_user *table)
+# - Supports Rebase (bit 63=0) & Bind (bit 63=1) chained 64-bit relocations
+#   plus BSS tail zeroing, RELRO mprotect(PROT_READ), fork/split refcounting,
+#   partial-error rollback, and 16 MiB memcg-accounted metadata cap
+# - Zero overhead on non-mfixup VMAs (single unlikely(vma->vm_mfixup) branch)
+#
+diff --git a/arch/x86/entry/syscalls/syscall_64.tbl b/arch/x86/entry/syscalls/syscall_64.tbl
+index d5b6045b0..c90b76c62 100644
+--- a/arch/x86/entry/syscalls/syscall_64.tbl
++++ b/arch/x86/entry/syscalls/syscall_64.tbl
+@@ -397,6 +397,7 @@
+ 470	common	listns			sys_listns
+ 471	common	rseq_slice_yield	sys_rseq_slice_yield
+ 472	common	fchroot			sys_fchroot
++473	common	mfixup			sys_mfixup
+ 
+ #
+ # Due to a historical design error, certain syscalls are numbered differently
+diff --git a/include/linux/mfixup.h b/include/linux/mfixup.h
+new file mode 100644
+index 000000000..ae92e17cb
+--- /dev/null
++++ b/include/linux/mfixup.h
+@@ -0,0 +1,74 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Page-in linking via mfixup() syscall (arXiv:2612.23814 — Ueyama & Shinagawa)
++ *
++ * Registers per-VMA chained relocation fixups with the kernel so private file
++ * mappings (e.g., ELF data/GOT/RELRO segments) are relocated lazily on first
++ * page fault instead of eagerly by userspace ld.so.
++ */
++#ifndef _LINUX_MFIXUP_H
++#define _LINUX_MFIXUP_H
++
++#include <linux/types.h>
++#include <linux/kref.h>
++
++#define MFIXUP_NO_FIXUP		0xFFFFU
++#define MFIXUP_MAX_RANGES	64U
++#define MFIXUP_MAX_MEM_BYTES	(16UL << 20) /* 16 MiB per call, charged to memcg */
++
++struct mfixup_range_user {
++	void __user *addr;
++	size_t len;
++	__u16 __user *chains;
++};
++
++struct mfixup_table_user {
++	size_t pagesz;
++	void __user *base;
++	size_t nimports;
++	__u64 __user *imports;
++	size_t nranges;
++	struct mfixup_range_user __user *ranges;
++};
++
++struct mfixup_shared {
++	struct kref kref;
++	u64 base;
++	size_t nimports;
++	u64 *imports;
++};
++
++struct mfixup_ctx {
++	struct kref kref;
++	struct mfixup_shared *shared;
++	unsigned long range_start;
++	unsigned long range_end; /* unaligned byte end; tail to PAGE_ALIGN is BSS zeroed */
++	size_t nr_pages;
++	u16 *chains;
++};
++
++struct vm_area_struct;
++struct page;
++
++#ifdef CONFIG_MMU
++void mfixup_ctx_get(struct mfixup_ctx *ctx);
++void mfixup_ctx_put(struct mfixup_ctx *ctx);
++bool mfixup_page_needs_fixup(const struct mfixup_ctx *ctx, unsigned long addr);
++int mfixup_apply_page(const struct mfixup_ctx *ctx, struct page *page,
++		      unsigned long addr);
++#else
++static inline void mfixup_ctx_get(struct mfixup_ctx *ctx) {}
++static inline void mfixup_ctx_put(struct mfixup_ctx *ctx) {}
++static inline bool mfixup_page_needs_fixup(const struct mfixup_ctx *ctx,
++					   unsigned long addr)
++{
++	return false;
++}
++static inline int mfixup_apply_page(const struct mfixup_ctx *ctx,
++				    struct page *page, unsigned long addr)
++{
++	return -EOPNOTSUPP;
++}
++#endif /* CONFIG_MMU */
++
++#endif /* _LINUX_MFIXUP_H */
+diff --git a/include/linux/mm_types.h b/include/linux/mm_types.h
+index 9f51a0ec6..7f22f9d01 100644
+--- a/include/linux/mm_types.h
++++ b/include/linux/mm_types.h
+@@ -1111,6 +1111,9 @@ struct vm_area_struct {
+ 	struct anon_vma_name *anon_name;
+ #endif
+ 	struct vm_userfaultfd_ctx vm_userfaultfd_ctx;
++#ifdef CONFIG_MMU
++	struct mfixup_ctx *vm_mfixup;
++#endif
+ #ifdef __HAVE_PFNMAP_TRACKING
+ 	struct pfnmap_track_ctx *pfnmap_track_ctx;
+ #endif
+diff --git a/include/linux/syscalls.h b/include/linux/syscalls.h
+index 552d9710a..823862c8a 100644
+--- a/include/linux/syscalls.h
++++ b/include/linux/syscalls.h
+@@ -850,6 +850,8 @@ asmlinkage long sys_process_mrelease(int pidfd, unsigned int flags);
+ asmlinkage long sys_remap_file_pages(unsigned long start, unsigned long size,
+ 			unsigned long prot, unsigned long pgoff,
+ 			unsigned long flags);
++struct mfixup_table_user;
++asmlinkage long sys_mfixup(struct mfixup_table_user __user *utable);
+ asmlinkage long sys_mseal(unsigned long start, size_t len, unsigned long flags);
+ asmlinkage long sys_mbind(unsigned long start, unsigned long len,
+ 				unsigned long mode,
+diff --git a/kernel/sys_ni.c b/kernel/sys_ni.c
+index c8be0abaa..87e134635 100644
+--- a/kernel/sys_ni.c
++++ b/kernel/sys_ni.c
+@@ -195,6 +195,7 @@ COND_SYSCALL(move_pages);
+ COND_SYSCALL(set_mempolicy_home_node);
+ COND_SYSCALL(cachestat);
+ COND_SYSCALL(mseal);
++COND_SYSCALL(mfixup);
+ 
+ COND_SYSCALL(perf_event_open);
+ COND_SYSCALL(accept4);
+diff --git a/mm/Makefile b/mm/Makefile
+index 2a3ec53d6..cc20d6c98 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -74,6 +74,7 @@ obj-y += slub.o
+ 
+ ifdef CONFIG_MMU
+ 	obj-$(CONFIG_ADVISE_SYSCALLS)	+= madvise.o
++	obj-y				+= mfixup.o
+ endif
+ 
+ obj-$(CONFIG_SWAP)	+= page_io.o swap_state.o swapfile.o
+diff --git a/mm/memory.c b/mm/memory.c
+index 4481455f1..2a9731fc7 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -40,6 +40,7 @@
+  */
+ 
+ #include <linux/kernel_stat.h>
++#include <linux/mfixup.h>
+ #include <linux/mm.h>
+ #include <linux/mm_inline.h>
+ #include <linux/sched/mm.h>
+@@ -5846,8 +5847,8 @@ void set_pte_range(struct vm_fault *vmf, struct folio *folio,
+ 		entry = pte_mkdirty(entry);
+ 	if (unlikely(vmf_orig_pte_uffd_wp(vmf)))
+ 		entry = pte_mkuffd(entry);
+-	/* copy-on-write page */
+-	if (write && !(vma->vm_flags & VM_SHARED)) {
++	/* copy-on-write page (or private mfixup page-in relocated page) */
++	if ((write || vmf->cow_page) && !(vma->vm_flags & VM_SHARED)) {
+ 		VM_BUG_ON_FOLIO(nr != 1, folio);
+ 		/*
+ 		 * Concurrent zapping might have dropped the PTL but not flushed
+@@ -5895,7 +5896,7 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
+ 	struct page *page;
+ 	struct folio *folio;
+ 	vm_fault_t ret;
+-	bool is_cow = (vmf->flags & FAULT_FLAG_WRITE) &&
++	bool is_cow = ((vmf->flags & FAULT_FLAG_WRITE) || vmf->cow_page) &&
+ 		      !(vma->vm_flags & VM_SHARED);
+ 	int type, nr_pages;
+ 	unsigned long addr;
+@@ -6190,6 +6191,62 @@ static vm_fault_t do_cow_fault(struct vm_fault *vmf)
+ 	return ret;
+ }
+ 
++static vm_fault_t do_mfixup_fault(struct vm_fault *vmf)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct folio *folio;
++	vm_fault_t ret;
++
++	/*
++	 * If this page has no fixups (and no BSS tail), a read fault can share
++	 * the clean page-cache folio directly without CoW allocation.
++	 */
++	if (!(vmf->flags & FAULT_FLAG_WRITE) &&
++	    !mfixup_page_needs_fixup(vma->vm_mfixup, vmf->address))
++		return do_read_fault(vmf);
++
++	ret = vmf_can_call_fault(vmf);
++	if (!ret)
++		ret = vmf_anon_prepare(vmf);
++	if (ret)
++		return ret;
++
++	folio = folio_prealloc(vma->vm_mm, vma, vmf->address, false);
++	if (!folio)
++		return VM_FAULT_OOM;
++
++	vmf->cow_page = &folio->page;
++
++	ret = __do_fault(vmf);
++	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))
++		goto uncharge_out;
++	if (ret & VM_FAULT_DONE_COW)
++		return ret;
++
++	if (copy_mc_user_highpage(vmf->cow_page, vmf->page, vmf->address, vma)) {
++		ret = VM_FAULT_HWPOISON;
++		goto unlock;
++	}
++
++	if (mfixup_apply_page(vma->vm_mfixup, vmf->cow_page, vmf->address)) {
++		ret = VM_FAULT_SIGBUS;
++		goto unlock;
++	}
++
++	__folio_mark_uptodate(folio);
++
++	ret |= finish_fault(vmf);
++unlock:
++	unlock_page(vmf->page);
++	put_page(vmf->page);
++	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))
++		goto uncharge_out;
++	return ret;
++uncharge_out:
++	folio_put(folio);
++	return ret;
++}
++
+ static vm_fault_t do_shared_fault(struct vm_fault *vmf)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+@@ -6269,7 +6326,9 @@ static vm_fault_t do_fault(struct vm_fault *vmf)
+ 
+ 			pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 		}
+-	} else if (!(vmf->flags & FAULT_FLAG_WRITE))
++	} else if (unlikely(vma->vm_mfixup))
++		ret = do_mfixup_fault(vmf);
++	else if (!(vmf->flags & FAULT_FLAG_WRITE))
+ 		ret = do_read_fault(vmf);
+ 	else if (!(vma->vm_flags & VM_SHARED))
+ 		ret = do_cow_fault(vmf);
+diff --git a/mm/mfixup.c b/mm/mfixup.c
+new file mode 100644
+index 000000000..23f00a63d
+--- /dev/null
++++ b/mm/mfixup.c
+@@ -0,0 +1,391 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * mm/mfixup.c — Page-in linking via mfixup() syscall (arXiv:2612.23814)
++ *
++ * Chained fixup 64-bit word format (x86-64, 4 KiB page):
++ *   Bit 63 == 0 (Rebase):
++ *     bits [62:54] : 9-bit next offset in 8-byte units (0 = end of chain)
++ *     bits [53:0]  : 54-bit signed addend -> *(u64 *)slot = base + addend
++ *   Bit 63 == 1 (Bind):
++ *     bits [62:54] : 9-bit next offset in 8-byte units (0 = end of chain)
++ *     bits [53:24] : 30-bit signed addend
++ *     bits [23:0]  : 24-bit import index -> *(u64 *)slot = imports[idx] + addend
++ */
++
++#include <linux/mfixup.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/uaccess.h>
++#include <linux/syscalls.h>
++#include <linux/highmem.h>
++#include <linux/bitops.h>
++#include <linux/overflow.h>
++#include <linux/mmap_lock.h>
++
++#include "vma.h"
++
++static void mfixup_shared_release(struct kref *kref)
++{
++	struct mfixup_shared *sh = container_of(kref, struct mfixup_shared, kref);
++
++	kvfree(sh->imports);
++	kfree(sh);
++}
++
++static void mfixup_ctx_release(struct kref *kref)
++{
++	struct mfixup_ctx *ctx = container_of(kref, struct mfixup_ctx, kref);
++
++	kvfree(ctx->chains);
++	if (ctx->shared)
++		kref_put(&ctx->shared->kref, mfixup_shared_release);
++	kfree(ctx);
++}
++
++void mfixup_ctx_get(struct mfixup_ctx *ctx)
++{
++	if (ctx)
++		kref_get(&ctx->kref);
++}
++
++void mfixup_ctx_put(struct mfixup_ctx *ctx)
++{
++	if (ctx)
++		kref_put(&ctx->kref, mfixup_ctx_release);
++}
++
++bool mfixup_page_needs_fixup(const struct mfixup_ctx *ctx, unsigned long addr)
++{
++	unsigned long pg_addr = addr & PAGE_MASK;
++	size_t idx;
++
++	if (!ctx || pg_addr < ctx->range_start)
++		return false;
++
++	idx = (pg_addr - ctx->range_start) >> PAGE_SHIFT;
++	if (idx >= ctx->nr_pages)
++		return false;
++
++	if (ctx->chains[idx] != MFIXUP_NO_FIXUP)
++		return true;
++
++	/* Partial tail page requires BSS zeroing past range_end */
++	if (ctx->range_end > pg_addr && ctx->range_end < pg_addr + PAGE_SIZE)
++		return true;
++
++	return false;
++}
++
++int mfixup_apply_page(const struct mfixup_ctx *ctx, struct page *page,
++		      unsigned long addr)
++{
++	unsigned long pg_addr = addr & PAGE_MASK;
++	size_t idx;
++	u16 off;
++	u8 *kaddr;
++	unsigned int steps = 0;
++	int ret = 0;
++
++	if (!ctx || pg_addr < ctx->range_start)
++		return 0;
++
++	idx = (pg_addr - ctx->range_start) >> PAGE_SHIFT;
++	if (idx >= ctx->nr_pages)
++		return 0;
++
++	off = ctx->chains[idx];
++	kaddr = kmap_local_page(page);
++
++	/* Zero BSS tail if range ends mid-page */
++	if (ctx->range_end > pg_addr && ctx->range_end < pg_addr + PAGE_SIZE) {
++		size_t tail_off = ctx->range_end - pg_addr;
++
++		memset(kaddr + tail_off, 0, PAGE_SIZE - tail_off);
++	}
++
++	if (off == MFIXUP_NO_FIXUP)
++		goto out_unmap;
++
++	while (true) {
++		u64 entry, val, next;
++
++		if (unlikely(off > PAGE_SIZE - sizeof(u64) || (off & 7) ||
++			     ++steps > (PAGE_SIZE / sizeof(u64)))) {
++			ret = -EINVAL;
++			goto out_unmap;
++		}
++
++		memcpy(&entry, kaddr + off, sizeof(entry));
++		next = (entry >> 54) & 0x1FFULL;
++
++		if (entry & BIT_ULL(63)) {
++			/* Bind fixup */
++			u32 imp_idx = (u32)(entry & 0xFFFFFFULL);
++			s64 addend = sign_extend64((entry >> 24) & 0x3FFFFFFFULL, 29);
++
++			if (unlikely(imp_idx >= ctx->shared->nimports)) {
++				ret = -EINVAL;
++				goto out_unmap;
++			}
++			val = ctx->shared->imports[imp_idx] + (u64)addend;
++		} else {
++			/* Rebase fixup */
++			s64 addend = sign_extend64(entry & ((1ULL << 54) - 1), 53);
++
++			val = ctx->shared->base + (u64)addend;
++		}
++
++		memcpy(kaddr + off, &val, sizeof(val));
++
++		if (!next)
++			break;
++
++		/* Strictly advance forward within the same 4 KiB page */
++		if (unlikely(off + (next << 3) > PAGE_SIZE - sizeof(u64))) {
++			ret = -EINVAL;
++			goto out_unmap;
++		}
++		off += (u16)(next << 3);
++	}
++
++out_unmap:
++	kunmap_local(kaddr);
++	return ret;
++}
++
++static int mfixup_attach_range(struct mm_struct *mm, struct mfixup_ctx *ctx)
++{
++	unsigned long start = ctx->range_start;
++	unsigned long end = PAGE_ALIGN(ctx->range_end);
++	struct vm_area_struct *vma;
++	VMA_ITERATOR(vmi, mm, start);
++	int err = 0;
++
++	vma = vma_lookup(mm, start);
++	if (!vma)
++		return -ENOMEM;
++
++	/* First pass: validate entire [start, end) is writable private file VMA(s) */
++	{
++		unsigned long cur = start;
++		struct vm_area_struct *iter = vma;
++
++		while (cur < end) {
++			if (!iter || iter->vm_start > cur)
++				return -ENOMEM;
++			if (!iter->vm_file || (iter->vm_flags & VM_SHARED))
++				return -EINVAL;
++			if (!(iter->vm_flags & VM_WRITE))
++				return -EACCES;
++			if (iter->vm_flags & VM_SEALED)
++				return -EPERM;
++			if (iter->vm_mfixup)
++				return -EBUSY;
++			cur = iter->vm_end;
++			iter = find_vma(mm, cur);
++		}
++	}
++
++	/* Second pass: split VMA boundaries cleanly and attach ctx */
++	vma_iter_set(&vmi, start);
++	vma = vma_find(&vmi, end);
++	while (vma && vma->vm_start < end) {
++		if (vma->vm_start < start) {
++			err = split_vma(&vmi, vma, start, 1);
++			if (err)
++				return err;
++			vma_iter_set(&vmi, start);
++			vma = vma_find(&vmi, end);
++			continue;
++		}
++		if (vma->vm_end > end) {
++			err = split_vma(&vmi, vma, end, 0);
++			if (err)
++				return err;
++			vma_iter_set(&vmi, vma->vm_start);
++			vma = vma_find(&vmi, end);
++			continue;
++		}
++
++		vma_start_write(vma);
++		/* Unmap any pre-faulted clean PTEs so first access applies fixups */
++		zap_vma_range(vma, vma->vm_start, vma->vm_end - vma->vm_start);
++		mfixup_ctx_get(ctx);
++		vma->vm_mfixup = ctx;
++
++		vma_iter_set(&vmi, vma->vm_end);
++		vma = vma_find(&vmi, end);
++	}
++
++	return 0;
++}
++
++static void mfixup_detach_range(struct mm_struct *mm, struct mfixup_ctx *ctx)
++{
++	unsigned long start = ctx->range_start;
++	unsigned long end = PAGE_ALIGN(ctx->range_end);
++	struct vm_area_struct *vma;
++	VMA_ITERATOR(vmi, mm, start);
++
++	for_each_vma_range(vmi, vma, end) {
++		if (vma->vm_mfixup == ctx) {
++			vma_start_write(vma);
++			vma->vm_mfixup = NULL;
++			mfixup_ctx_put(ctx);
++		}
++	}
++}
++
++SYSCALL_DEFINE1(mfixup, struct mfixup_table_user __user *, utable)
++{
++	struct mfixup_table_user tbl;
++	struct mfixup_range_user *uranges = NULL;
++	struct mfixup_shared *shared = NULL;
++	struct mfixup_ctx **ctxs = NULL;
++	size_t mem_used = 0;
++	size_t i, attached = 0;
++	int ret = 0;
++
++	if (!utable)
++		return -EINVAL;
++
++	if (copy_from_user(&tbl, utable, sizeof(tbl)))
++		return -EFAULT;
++
++	if (tbl.pagesz != PAGE_SIZE)
++		return -EINVAL;
++	if (!tbl.nranges || tbl.nranges > MFIXUP_MAX_RANGES || !tbl.ranges)
++		return -EINVAL;
++	if (tbl.nimports && !tbl.imports)
++		return -EINVAL;
++
++	/* Charge and cap kernel metadata at 16 MiB per call */
++	if (tbl.nimports > (MFIXUP_MAX_MEM_BYTES / sizeof(u64)))
++		return -E2BIG;
++	mem_used = tbl.nimports * sizeof(u64);
++
++	uranges = kmalloc_array(tbl.nranges, sizeof(*uranges),
++				GFP_KERNEL_ACCOUNT);
++	if (!uranges)
++		return -ENOMEM;
++
++	if (copy_from_user(uranges, tbl.ranges,
++			   tbl.nranges * sizeof(*uranges))) {
++		ret = -EFAULT;
++		goto out_free_uranges;
++	}
++
++	shared = kzalloc(sizeof(*shared), GFP_KERNEL_ACCOUNT);
++	if (!shared) {
++		ret = -ENOMEM;
++		goto out_free_uranges;
++	}
++	kref_init(&shared->kref);
++	shared->base = (u64)(unsigned long)tbl.base;
++	shared->nimports = tbl.nimports;
++
++	if (tbl.nimports) {
++		shared->imports = kvmalloc_array(tbl.nimports, sizeof(u64),
++						 GFP_KERNEL_ACCOUNT);
++		if (!shared->imports) {
++			ret = -ENOMEM;
++			goto out_put_shared;
++		}
++		if (copy_from_user(shared->imports, tbl.imports,
++				   tbl.nimports * sizeof(u64))) {
++			ret = -EFAULT;
++			goto out_put_shared;
++		}
++	}
++
++	ctxs = kcalloc(tbl.nranges, sizeof(*ctxs), GFP_KERNEL_ACCOUNT);
++	if (!ctxs) {
++		ret = -ENOMEM;
++		goto out_put_shared;
++	}
++
++	for (i = 0; i < tbl.nranges; i++) {
++		unsigned long rstart = (unsigned long)uranges[i].addr;
++		unsigned long rlen = uranges[i].len;
++		unsigned long rend, aligned_end;
++		size_t nr_pages, cbytes;
++		struct mfixup_ctx *ctx;
++
++		if (!PAGE_ALIGNED(rstart) || !rlen || !uranges[i].chains) {
++			ret = -EINVAL;
++			goto out_free_ctxs;
++		}
++		if (check_add_overflow(rstart, rlen, &rend)) {
++			ret = -EINVAL;
++			goto out_free_ctxs;
++		}
++		aligned_end = PAGE_ALIGN(rend);
++		if (aligned_end <= rstart || aligned_end > TASK_SIZE) {
++			ret = -EINVAL;
++			goto out_free_ctxs;
++		}
++		nr_pages = (aligned_end - rstart) >> PAGE_SHIFT;
++		if (check_mul_overflow(nr_pages, sizeof(u16), &cbytes) ||
++		    check_add_overflow(mem_used, cbytes, &mem_used) ||
++		    mem_used > MFIXUP_MAX_MEM_BYTES) {
++			ret = -E2BIG;
++			goto out_free_ctxs;
++		}
++
++		ctx = kzalloc(sizeof(*ctx), GFP_KERNEL_ACCOUNT);
++		if (!ctx) {
++			ret = -ENOMEM;
++			goto out_free_ctxs;
++		}
++		kref_init(&ctx->kref);
++		kref_get(&shared->kref);
++		ctx->shared = shared;
++		ctx->range_start = rstart;
++		ctx->range_end = rend;
++		ctx->nr_pages = nr_pages;
++		ctx->chains = kvmalloc_array(nr_pages, sizeof(u16),
++					     GFP_KERNEL_ACCOUNT);
++		if (!ctx->chains) {
++			mfixup_ctx_put(ctx);
++			ret = -ENOMEM;
++			goto out_free_ctxs;
++		}
++		if (copy_from_user(ctx->chains, uranges[i].chains, cbytes)) {
++			mfixup_ctx_put(ctx);
++			ret = -EFAULT;
++			goto out_free_ctxs;
++		}
++		ctxs[i] = ctx;
++	}
++
++	if (mmap_write_lock_killable(current->mm)) {
++		ret = -EINTR;
++		goto out_free_ctxs;
++	}
++
++	for (i = 0; i < tbl.nranges; i++) {
++		ret = mfixup_attach_range(current->mm, ctxs[i]);
++		if (ret) {
++			while (attached > 0)
++				mfixup_detach_range(current->mm, ctxs[--attached]);
++			break;
++		}
++		attached++;
++	}
++
++	mmap_write_unlock(current->mm);
++
++out_free_ctxs:
++	for (i = 0; i < tbl.nranges; i++) {
++		if (ctxs[i])
++			mfixup_ctx_put(ctxs[i]);
++	}
++	kfree(ctxs);
++out_put_shared:
++	kref_put(&shared->kref, mfixup_shared_release);
++out_free_uranges:
++	kfree(uranges);
++	return ret;
++}
+diff --git a/mm/vma.c b/mm/vma.c
+index c82e9306b..2a839ec02 100644
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -123,6 +123,10 @@ static inline bool is_mergeable_vma(struct vma_merge_struct *vmg, bool merge_nex
+ 		return false;
+ 	if (!anon_vma_name_eq(anon_vma_name(vma), vmg->anon_name))
+ 		return false;
++#ifdef CONFIG_MMU
++	if (unlikely(vma->vm_mfixup || (vmg->middle && vmg->middle->vm_mfixup)))
++		return false;
++#endif
+ 	return true;
+ }
+ 
+diff --git a/mm/vma_init.c b/mm/vma_init.c
+index d661f229a..34707ca86 100644
+--- a/mm/vma_init.c
++++ b/mm/vma_init.c
+@@ -10,6 +10,7 @@
+  * vma_internal.h and external VMA API declarations in vma.h.
+  */
+ #include "vma_internal.h"
++#include <linux/mfixup.h>
+ #include "vma.h"
+ 
+ /* SLAB cache for vm_area_struct structures */
+@@ -80,6 +81,9 @@ static void vm_area_init_from(const struct vm_area_struct *src,
+ #ifdef __HAVE_PFNMAP_TRACKING
+ 	dest->pfnmap_track_ctx = NULL;
+ #endif
++#ifdef CONFIG_MMU
++	dest->vm_mfixup = src->vm_mfixup;
++#endif
+ }
+ 
+ #ifdef __HAVE_PFNMAP_TRACKING
+@@ -145,6 +149,10 @@ struct vm_area_struct *vm_area_dup(struct vm_area_struct *orig)
+ 	INIT_LIST_HEAD(&new->anon_vma_chain);
+ 	vma_numab_state_init(new);
+ 	dup_anon_vma_name(orig, new);
++#ifdef CONFIG_MMU
++	if (unlikely(new->vm_mfixup))
++		mfixup_ctx_get(new->vm_mfixup);
++#endif
+ 
+ 	return new;
+ }
+@@ -155,6 +163,12 @@ void vm_area_free(struct vm_area_struct *vma)
+ 	vma_assert_detached(vma);
+ 	vma_numab_state_free(vma);
+ 	free_anon_vma_name(vma);
++#ifdef CONFIG_MMU
++	if (unlikely(vma->vm_mfixup)) {
++		mfixup_ctx_put(vma->vm_mfixup);
++		vma->vm_mfixup = NULL;
++	}
++#endif
+ 	vma_pfnmap_track_ctx_release(vma);
+ 	kmem_cache_free(vm_area_cachep, vma);
+ }

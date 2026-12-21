@@ -1,0 +1,9 @@
+8e310aa5c5b33fad5f09c94a7e6915c1558436c4df7000a4bc58384e2fc73531  0020-linux7.4-f0x-exp-kbuild-7.5-speedups.patch
+890d46389db47f0f16d39c696ebec84fd01fa8669b909ca8bae2996192beaa78  0021-linux7.4-f0x-exp-intel-pstate-dynamic-epp.patch
+52681221f2787f2ba376be87d9851f6abce102a62ef0dcafc6a860205fd05599  0022-linux7.4-f0x-exp-mglru-fg-v9.patch
+3ac4fe75c47c6d0fdb4761d3639d977099d15b927dbdadd389ca96fd816a4079  0023-linux7.4-f0x-lab-redox-sync-ipc-handoff.patch
+8952e8a71beb007c42b2b40f3f7ad2431c8555caff29ead6ac3f3b54c709a6b7  0024-linux7.4-f0x-lab-lockless-filemap-read-v2.patch
+fd5775cc7d02d7fa321e0dce959c021c3c897851546377dc40c936aa96c2a182  0025-linux7.4-f0x-lab-mfixup-page-in-linking.patch
+37e22e7de54c504231405a77764036b29e98af1f249dbbde0547ad3f9e84c389  0026-linux7.4-f0x-lab-zstd-static-bmi2.patch
+a99f1383b4c772e7d462457ea1079185b74fad80565cb88f468ff3174ba76229  0027-linux7.4-f0x-lab-inline-finish-task-switch.patch
+ece888b9445284922a58214895449e901d49dcccdb588c748b13db43c393b5a8  0028-linux7.4-f0x-lab-batched-gup-fast-and-slow.patch

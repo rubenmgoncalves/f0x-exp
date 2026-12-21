@@ -1,0 +1,136 @@
+# In-kernel per-core Dynamic HWP EPP inside intel_cpufreq_hwp_update() (schedutil fast path)
+# - Zero extra MSR writes, zero IPIs, zero userspace polling, 0 us burst latency
+# - Toggleable live at /sys/devices/system/cpu/intel_pstate/hwp_dynamic_epp (default 1)
+# - Preserves cpu->epp_cached reporting so f0x-napd baseline EPP stays conflict-free
+# - Respects explicit HWP_EPP_POWERSAVE (power / thermald-assist / power-saver)
+#
+diff --git a/drivers/cpufreq/intel_pstate.c b/drivers/cpufreq/intel_pstate.c
+index 05c0ba06e..cc6bad34b 100644
+--- a/drivers/cpufreq/intel_pstate.c
++++ b/drivers/cpufreq/intel_pstate.c
+@@ -302,6 +302,7 @@ static bool hwp_active __ro_after_init;
+ static bool per_cpu_limits __ro_after_init;
+ static bool hwp_forced __ro_after_init;
+ static bool hwp_boost __read_mostly;
++static bool hwp_dynamic_epp_enabled __read_mostly = true;
+ static bool hwp_is_hybrid;
+ static u32 hwp_desired_mask __read_mostly = ~0U;
+ 
+@@ -579,6 +580,17 @@ static s16 intel_pstate_get_epp(struct cpudata *cpu_data, u64 hwp_req_data)
+ 	s16 epp = -EOPNOTSUPP;
+ 
+ 	if (boot_cpu_has(X86_FEATURE_HWP_EPP)) {
++		/*
++		 * When hwp_dynamic_epp is active, MSR_HWP_REQUEST holds a
++		 * transient per-core boosted EPP; report the user/f0x-napd
++		 * baseline cached in epp_cached so userspace never fights it.
++		 */
++		if (!hwp_req_data && READ_ONCE(hwp_dynamic_epp_enabled)) {
++			s16 cached = READ_ONCE(cpu_data->epp_cached);
++
++			if (cached >= 0)
++				return cached;
++		}
+ 		/*
+ 		 * When hwp_req_data is 0, means that caller didn't read
+ 		 * MSR_HWP_REQUEST, so need to read and get EPP.
+@@ -690,7 +702,7 @@ static int intel_pstate_set_epp(struct cpudata *cpu, u32 epp)
+ 	WRITE_ONCE(cpu->hwp_req_cached, value);
+ 	ret = wrmsrq_on_cpu(cpu->cpu, MSR_HWP_REQUEST, value);
+ 	if (!ret)
+-		cpu->epp_cached = epp;
++		WRITE_ONCE(cpu->epp_cached, epp);
+ 
+ 	return ret;
+ }
+@@ -1789,7 +1801,42 @@ define_one_global_rw(max_perf_pct);
+ define_one_global_rw(min_perf_pct);
+ define_one_global_ro(turbo_pct);
+ define_one_global_ro(num_pstates);
++static ssize_t show_hwp_dynamic_epp(struct kobject *kobj,
++				    struct kobj_attribute *attr, char *buf)
++{
++	return sprintf(buf, "%u\n", READ_ONCE(hwp_dynamic_epp_enabled));
++}
++
++static ssize_t store_hwp_dynamic_epp(struct kobject *a,
++				     struct kobj_attribute *b,
++				     const char *buf, size_t count)
++{
++	unsigned int input;
++	bool enabled;
++	int ret, cpu;
++
++	ret = kstrtouint(buf, 10, &input);
++	if (ret)
++		return ret;
++
++	enabled = !!input;
++	guard(mutex)(&intel_pstate_driver_lock);
++	WRITE_ONCE(hwp_dynamic_epp_enabled, enabled);
++
++	if (!enabled && boot_cpu_has(X86_FEATURE_HWP_EPP)) {
++		for_each_online_cpu(cpu) {
++			struct cpudata *cd = all_cpu_data[cpu];
++
++			if (cd && READ_ONCE(cd->epp_cached) >= 0)
++				intel_pstate_set_epp(cd, READ_ONCE(cd->epp_cached));
++		}
++	}
++
++	return count;
++}
++
+ define_one_global_rw(hwp_dynamic_boost);
++define_one_global_rw(hwp_dynamic_epp);
+ define_one_global_rw(energy_efficiency);
+ 
+ static struct attribute *intel_pstate_attributes[] = {
+@@ -1847,6 +1894,11 @@ static void __init intel_pstate_sysfs_expose_params(void)
+ 		rc = sysfs_create_file(intel_pstate_kobject, &energy_efficiency.attr);
+ 		WARN_ON(rc);
+ 	}
++
++	if (hwp_active && boot_cpu_has(X86_FEATURE_HWP_EPP)) {
++		rc = sysfs_create_file(intel_pstate_kobject, &hwp_dynamic_epp.attr);
++		WARN_ON(rc);
++	}
+ }
+ 
+ static void __init intel_pstate_sysfs_remove(void)
+@@ -1854,6 +1906,9 @@ static void __init intel_pstate_sysfs_remove(void)
+ 	if (!intel_pstate_kobject)
+ 		return;
+ 
++	if (hwp_active && boot_cpu_has(X86_FEATURE_HWP_EPP))
++		sysfs_remove_file(intel_pstate_kobject, &hwp_dynamic_epp.attr);
++
+ 	sysfs_remove_group(intel_pstate_kobject, &intel_pstate_attr_group);
+ 
+ 	if (!boot_cpu_has(X86_FEATURE_HYBRID_CPU)) {
+@@ -3194,6 +3249,25 @@ static void intel_cpufreq_hwp_update(struct cpudata *cpu, u32 min, u32 max,
+ 	value &= ~HWP_DESIRED_PERF(~0L);
+ 	value |= HWP_DESIRED_PERF(desired & hwp_desired_mask);
+ 
++	if (READ_ONCE(hwp_dynamic_epp_enabled) && boot_cpu_has(X86_FEATURE_HWP_EPP)) {
++		s16 base_epp = READ_ONCE(cpu->epp_cached);
++
++		if (base_epp < 0)
++			base_epp = cpu->epp_default;
++		if (base_epp >= 0 && base_epp < HWP_EPP_POWERSAVE) {
++			u32 guar = HWP_GUARANTEED_PERF(READ_ONCE(cpu->hwp_cap_cached));
++			u32 eff_epp = (u32)base_epp;
++
++			if (guar && desired >= guar)
++				eff_epp = min_t(u32, eff_epp, 0U);
++			else if (guar && desired * 5 >= guar * 3)
++				eff_epp = min_t(u32, eff_epp, 96U);
++
++			value &= ~GENMASK_ULL(31, 24);
++			value |= (u64)eff_epp << 24;
++		}
++	}
++
+ 	if (value == prev)
+ 		return;
+ 

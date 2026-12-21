@@ -1,0 +1,123 @@
+# Redox-OS-inspired synchronous same-core AF_UNIX / IPC handoff for EEVDF + BORE
+# - Keeps WF_SYNC wakeups (Wayland -> GNOME Mutter cpu.compositor=1 and 1:1
+#   interactive IPC ping-pong) on the waker's warm L1/L2 CPU (zero cross-core IPI)
+# - Live-toggleable via sysctl kernel.sched_f0x_sync_handoff (default 1)
+# - Telemetry counter at kernel.sched_f0x_sync_handoff_events
+#
+diff --git a/include/linux/sched/bore.h b/include/linux/sched/bore.h
+index 6d729a63b..686f32fdf 100644
+--- a/include/linux/sched/bore.h
++++ b/include/linux/sched/bore.h
+@@ -64,7 +64,9 @@ extern void reweight_task_fair(struct rq *rq, struct task_struct *p,
+ extern u8   __read_mostly sched_bore_hload_preempt;
+ extern u8   __read_mostly sched_bore_eevdf_slice;
+ extern u8   __read_mostly sched_f0x_compositor_boost;
++extern u8   __read_mostly sched_f0x_sync_handoff;
+ DECLARE_PER_CPU(unsigned long, sched_bore_hload_preempt_events);
+ DECLARE_PER_CPU(unsigned long, sched_f0x_compositor_boost_events);
++DECLARE_PER_CPU(unsigned long, sched_f0x_sync_handoff_events);
+ 
+ #endif /* _KERNEL_SCHED_BORE_H */
+diff --git a/kernel/sched/bore.c b/kernel/sched/bore.c
+index f56b773b6..795972c92 100644
+--- a/kernel/sched/bore.c
++++ b/kernel/sched/bore.c
+@@ -22,8 +22,10 @@ uint __read_mostly sched_credit_cap_us = 16000;
+ u8   __read_mostly sched_bore_hload_preempt   = 1;
+ u8   __read_mostly sched_bore_eevdf_slice     = 1;
+ u8   __read_mostly sched_f0x_compositor_boost = 1;
++u8   __read_mostly sched_f0x_sync_handoff     = 1;
+ DEFINE_PER_CPU(unsigned long, sched_bore_hload_preempt_events);
+ DEFINE_PER_CPU(unsigned long, sched_f0x_compositor_boost_events);
++DEFINE_PER_CPU(unsigned long, sched_f0x_sync_handoff_events);
+ 
+ static int __maybe_unused maxval_prio    =   39;
+ static int __maybe_unused maxval_6_bits  =   63;
+@@ -515,6 +517,14 @@ static int proc_bore_comp_events_ro(const struct ctl_table *table, int write,
+ 				       write, buffer, lenp, ppos);
+ }
+ 
++static int proc_bore_sync_handoff_events_ro(const struct ctl_table *table,
++					    int write, void __user *buffer,
++					    size_t *lenp, loff_t *ppos)
++{
++	return proc_bore_sum_percpu_ro(&sched_f0x_sync_handoff_events,
++				       write, buffer, lenp, ppos);
++}
++
+ static struct ctl_table sched_bore_sysctls[] = {
+ 	{
+ 		.procname	= "sched_bore",
+@@ -625,6 +635,21 @@ static struct ctl_table sched_bore_sysctls[] = {
+ 		.mode		= 0444,
+ 		.proc_handler = proc_bore_comp_events_ro,
+ 	},
++	{
++		.procname	= "sched_f0x_sync_handoff",
++		.data		= &sched_f0x_sync_handoff,
++		.maxlen		= sizeof(u8),
++		.mode		= 0644,
++		.proc_handler = proc_dou8vec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "sched_f0x_sync_handoff_events",
++		.maxlen		= sizeof(unsigned long),
++		.mode		= 0444,
++		.proc_handler = proc_bore_sync_handoff_events_ro,
++	},
+ };
+ 
+ static int __init sched_bore_sysctl_init(void) {
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 86d2b525d..8cc684f93 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -10122,6 +10122,29 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+ 		    cpumask_test_cpu(cpu, p->cpus_ptr))
+ 			return cpu;
+ 
++#ifdef CONFIG_SCHED_BORE
++		/*
++		 * Redox-OS-inspired synchronous IPC direct same-core handoff:
++		 * When a task performs a synchronous wakeup (WF_SYNC, e.g.
++		 * Wayland AF_UNIX sendmsg -> epoll_wait) and this CPU is not
++		 * overloaded, keep the wakee on the waker's warm L1/L2 core
++		 * instead of bouncing it to an idle sibling via IPI.
++		 */
++		if (sync && READ_ONCE(sched_f0x_sync_handoff) &&
++		    in_task() && cpumask_test_cpu(cpu, p->cpus_ptr) &&
++		    p->policy == SCHED_NORMAL) {
++			unsigned int nr = this_rq()->nr_running;
++			bool comp = READ_ONCE(sched_f0x_compositor_boost) &&
++				    task_in_compositor_cgroup(p);
++
++			if ((comp && nr <= 2) ||
++			    (nr <= 1 && !wake_wide(p) && bore_score(p) <= 12)) {
++				this_cpu_inc(sched_f0x_sync_handoff_events);
++				return cpu;
++			}
++		}
++#endif
++
+ 		if (!is_rd_overutilized(this_rq()->rd)) {
+ 			new_cpu = find_energy_efficient_cpu(p, prev_cpu);
+ 			if (new_cpu >= 0)
+@@ -10402,6 +10425,16 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
+ 	}
+ 
+ #ifdef CONFIG_SCHED_BORE
++	/*
++	 * Synchronous compositor handoff: if a Wayland client wakes a
++	 * cpu.compositor=1 task with WF_SYNC on this CPU, preempt immediately.
++	 */
++	if ((wake_flags & WF_SYNC) && READ_ONCE(sched_f0x_sync_handoff) &&
++	    READ_ONCE(sched_f0x_compositor_boost) &&
++	    task_in_compositor_cgroup(p) && entity_eligible(cfs_rq, pse)) {
++		goto preempt;
++	}
++
+ 	/*
+ 	 * Likewise, if @p is heavier than current (under BORE: more
+ 	 * interactive), per kernel.sched_burst_protect_slice_lv, override

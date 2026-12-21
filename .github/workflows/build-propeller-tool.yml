@@ -1,0 +1,84 @@
+name: Build LLVM Propeller Tool (generate_propeller_profiles)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "google/llvm-propeller git ref (branch or commit)"
+        required: true
+        default: "main"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-propeller-tool:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Build generate_propeller_profiles in ubuntu:26.04 container
+        env:
+          PROPELLER_REF: ${{ inputs.ref }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          docker run --rm \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e PROPELLER_REF="${PROPELLER_REF}" \
+            -v "$GITHUB_WORKSPACE/out:/out" \
+            ubuntu:26.04 \
+            bash -euo pipefail -c '
+              apt-get update -qq
+              apt-get install -y --no-install-recommends \
+                git curl ca-certificates cmake ninja-build python3 \
+                clang-21 lld-21 llvm-21 \
+                libelf-dev libssl-dev libzstd-dev zlib1g-dev pkg-config
+
+              git clone --depth 1 --branch "$PROPELLER_REF" https://github.com/google/llvm-propeller.git /src \
+                || { git clone https://github.com/google/llvm-propeller.git /src && git -C /src checkout "$PROPELLER_REF"; }
+
+              cd /src
+              REV="$(git rev-parse --short=10 HEAD)"
+              echo "Building google/llvm-propeller @ ${REV} with clang-21..."
+
+              export CC=clang-21
+              export CXX=clang++-21
+
+              cmake -G Ninja -B build \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DBUILD_TESTING=OFF \
+                -DLLVM_TARGETS_TO_BUILD=X86 \
+                -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-21" \
+                -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld-21"
+
+              ninja -C build -j"$(nproc)" generate_propeller_profiles
+
+              install -m 0755 build/propeller/generate_propeller_profiles /out/generate_propeller_profiles
+              strip --strip-unneeded /out/generate_propeller_profiles || true
+              echo "${REV}" > /out/PROPELLER_REV
+              chmod -R a+rX /out
+              ls -lh /out/generate_propeller_profiles
+              /out/generate_propeller_profiles --help 2>&1 | head -n 25 || true
+            '
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          REV="$(tr -d '[:space:]' < "$GITHUB_WORKSPACE/out/PROPELLER_REV")"
+          TAG="llvm-propeller-${REV}"
+          (cd "$GITHUB_WORKSPACE/out" && sha256sum generate_propeller_profiles > SHA256SUMS)
+          NOTES="Built \`generate_propeller_profiles\` from \`google/llvm-propeller@${REV}\` in \`ubuntu:26.04\` with \`clang-21\` (supports Clang 21 \`SHT_LLVM_BB_ADDR_MAP\` v3 for Linux 7.4+ Propeller)."
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$GITHUB_WORKSPACE/out/generate_propeller_profiles" "$GITHUB_WORKSPACE/out/SHA256SUMS" --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" "$GITHUB_WORKSPACE/out/generate_propeller_profiles" "$GITHUB_WORKSPACE/out/SHA256SUMS" \
+              --repo "${{ github.repository }}" \
+              --title "LLVM Propeller ${REV} (Ubuntu 26.04 / Clang 21)" \
+              --notes "$NOTES"
+          fi

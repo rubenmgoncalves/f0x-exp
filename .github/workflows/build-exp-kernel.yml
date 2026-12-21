@@ -1,0 +1,200 @@
+name: Build f0x-exp Kernel (Clang 21 ThinLTO + AutoFDO + Propeller)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Linux kernel version (e.g. 7.4-rc7 or 7.4.0)"
+        required: true
+        default: "7.4-rc7"
+        type: string
+      stage:
+        description: "stage1 = base LBR; stage2 = AutoFDO + Propeller metadata (+ vmlinux); stage3 = final AutoFDO + Propeller"
+        required: true
+        default: "stage1"
+        type: choice
+        options:
+          - stage1
+          - stage2
+          - stage3
+      base_ref:
+        description: "Optional f0x-kernel ref override (blank = use kernel/BASE_REF)"
+        required: false
+        default: ""
+        type: string
+      verify_nvidia_dkms:
+        description: "Verify Ubuntu nvidia-dkms-open compiles cleanly against built headers"
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: "Publish .deb + vmlinux artifacts to a GitHub Release on f0x-exp"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: f0x-exp-${{ inputs.version }}-${{ inputs.stage }}
+  cancel-in-progress: false
+
+jobs:
+  build-exp-kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    env:
+      TARGET_VERSION: ${{ inputs.version }}
+      STAGE: ${{ inputs.stage }}
+      VERIFY_NVIDIA: ${{ inputs.verify_nvidia_dkms }}
+      PUBLISH_RELEASE: ${{ inputs.publish_release }}
+
+    steps:
+      - name: Free runner disk space for ThinLTO kernel build
+        run: |
+          echo "Runner specs: $(nproc) vCPUs, $(free -h | awk '/^Mem:/{print $2}') RAM"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Checkout f0x-exp
+        uses: actions/checkout@v4
+        with:
+          path: exp
+
+      - name: Resolve pinned f0x-kernel base ref
+        id: base_ref
+        run: |
+          REF="${{ inputs.base_ref }}"
+          if [[ -z "$REF" ]]; then
+            REF="$(tr -d '[:space:]' < "$GITHUB_WORKSPACE/exp/kernel/BASE_REF")"
+          fi
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "Using f0x-kernel base ref: ${REF}"
+
+      - name: Checkout canonical f0x-kernel base (read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: rubenmgoncalves/f0x-kernel
+          ref: ${{ steps.base_ref.outputs.ref }}
+          ssh-key: ${{ secrets.F0X_KERNEL_DEPLOY_KEY }}
+          path: base
+
+      - name: Restore ThinLTO cache
+        uses: actions/cache@v4
+        with:
+          path: base/builds/.thinlto-cache
+          key: thinlto-${{ inputs.version }}-${{ inputs.stage }}-${{ hashFiles('exp/kernel/BASE_REF', 'exp/kernel/patches/SHA256SUMS') }}
+          restore-keys: |
+            thinlto-${{ inputs.version }}-${{ inputs.stage }}-
+            thinlto-${{ inputs.version }}-
+
+      - name: Compile f0x-exp kernel inside ubuntu:26.04 container
+        id: build
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          docker run --rm \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e TARGET_VERSION="${TARGET_VERSION}" \
+            -e STAGE="${STAGE}" \
+            -e VERIFY_NVIDIA="${VERIFY_NVIDIA}" \
+            -v "$GITHUB_WORKSPACE/base:/base" \
+            -v "$GITHUB_WORKSPACE/exp:/exp" \
+            -v "$GITHUB_WORKSPACE/out:/out" \
+            ubuntu:26.04 \
+            bash -euo pipefail -c '
+              apt-get update -qq
+              apt-get install -y --no-install-recommends \
+                bc bison flex libssl-dev libelf-dev dwarves zstd debhelper rsync \
+                build-essential curl ca-certificates git python3 xz-utils kmod \
+                cpio gnupg gawk time dpkg-dev pahole \
+                clang-21 lld-21 llvm-21 lld
+
+              cd /base
+              ARGS=(--ci --force --exp --version "$TARGET_VERSION" --extra-patches /exp/kernel/patches)
+
+              if [[ "$STAGE" == "stage1" ]]; then
+                # Stage 1: Clang 21 + ThinLTO + AutoFDO instrumentation + save matching vmlinux-*.zst
+                ARGS+=(--autofdo --suffix -s1 --keep-vmlinux)
+              elif [[ "$STAGE" == "stage2" ]]; then
+                # Stage 2: AutoFDO-optimized + Propeller metadata + save vmlinux-*.zst for Stage-3 Propeller LBR
+                # (Per Linux Documentation/dev-tools/propeller.rst, Propeller must profile the AutoFDO binary!)
+                AFDO="/exp/kernel/profiles/f0x-exp.afdo"
+                [[ -f "$AFDO" ]] || { echo "ERROR: Missing Stage-2 AutoFDO profile: $AFDO" >&2; exit 1; }
+                ARGS+=(--autofdo "$AFDO" --propeller --suffix -s2 --keep-vmlinux)
+              else
+                # Stage 3: Final Clang 21 + ThinLTO + AutoFDO + Propeller optimized build
+                AFDO="/exp/kernel/profiles/f0x-exp.afdo"
+                PROP_PFX="/exp/kernel/profiles/f0x-exp"
+                [[ -f "$AFDO" ]] || { echo "ERROR: Missing AutoFDO profile: $AFDO" >&2; exit 1; }
+                [[ -f "${PROP_PFX}_cc_profile.txt" && -f "${PROP_PFX}_ld_profile.txt" ]] || {
+                  echo "ERROR: Missing Propeller profiles (${PROP_PFX}_{cc,ld}_profile.txt)" >&2; exit 1;
+                }
+                ARGS+=(--autofdo "$AFDO" --propeller "$PROP_PFX" --suffix -pgo)
+              fi
+
+              ./scripts/update-kernel.sh "${ARGS[@]}"
+
+              cp -v builds/linux-image-*.deb builds/linux-headers-*.deb /out/
+              cp -v builds/config-*.last /out/ || true
+              if [[ "$STAGE" == "stage1" || "$STAGE" == "stage2" ]]; then
+                cp -v builds/vmlinux-*.zst /out/ || true
+              fi
+
+              if [[ "$VERIFY_NVIDIA" == "true" ]]; then
+                echo "=== Verifying NVIDIA DKMS compile against built f0x-exp headers ==="
+                if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+                  sed -i "s/Components: main universe/Components: main restricted universe/" /etc/apt/sources.list.d/ubuntu.sources
+                  apt-get update -qq
+                fi
+                apt-get install -y --no-install-recommends dkms nvidia-dkms-open || true
+                HEADERS_DEB="$(ls -1 /out/linux-headers-*.deb | head -n 1)"
+                KREL="$(dpkg-deb -f "$HEADERS_DEB" Package | sed "s/^linux-headers-//")"
+                dpkg -i "$HEADERS_DEB"
+                NV_VER="$(ls -1d /usr/src/nvidia-* 2>/dev/null | sed "s|/usr/src/nvidia-||" | sort -V | tail -n 1 || true)"
+                if [[ -n "$NV_VER" ]]; then
+                  ./scripts/patch-nvidia-dkms.sh "$KREL" "$NV_VER" --patch-only || true
+                  PATH="/usr/lib/llvm-21/bin:${PATH}" dkms build -m nvidia -v "$NV_VER" -k "$KREL"
+                  echo "NVIDIA DKMS ${NV_VER} compiled cleanly for ${KREL}!"
+                else
+                  echo "::warning::No nvidia-dkms-open source package found in ubuntu:26.04 container."
+                fi
+              fi
+
+              # Ensure host runner user can read/tar ThinLTO cache and output artifacts
+              chmod -R a+rX /base/builds/.thinlto-cache /out 2>/dev/null || true
+            '
+          ls -lh "$GITHUB_WORKSPACE/out"
+          IMG_DEB="$(basename "$(ls -1 "$GITHUB_WORKSPACE/out"/linux-image-*.deb | head -n 1)")"
+          KREL="$(echo "$IMG_DEB" | sed -E 's/^linux-image-([^_]+)_.*/\1/')"
+          echo "krel=${KREL}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: f0x-exp-${{ steps.build.outputs.krel }}
+          path: out/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: env.PUBLISH_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KREL: ${{ steps.build.outputs.krel }}
+          BASE_REF: ${{ steps.base_ref.outputs.ref }}
+        run: |
+          TAG="v${KREL}"
+          (cd "$GITHUB_WORKSPACE/out" && sha256sum linux-*.deb vmlinux-*.zst 2>/dev/null > SHA256SUMS || sha256sum linux-*.deb > SHA256SUMS)
+          ASSETS=("$GITHUB_WORKSPACE"/out/linux-*.deb "$GITHUB_WORKSPACE/out/SHA256SUMS")
+          for v in "$GITHUB_WORKSPACE"/out/vmlinux-*.zst; do
+            [[ -f "$v" ]] && ASSETS+=("$v")
+          done
+          NOTES="Experimental \`f0x-exp\` kernel (${STAGE}, Clang 21 ThinLTO + AutoFDO + Propeller, \`-march=tigerlake\`, base \`f0x-kernel@${BASE_REF}\`)."
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --repo "${{ github.repository }}" \
+              --title "f0x-exp ${KREL} (${STAGE})" \
+              --notes "$NOTES"
+          fi

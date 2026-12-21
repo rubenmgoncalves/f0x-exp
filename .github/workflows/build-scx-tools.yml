@@ -1,0 +1,67 @@
+name: Build sched_ext Tools (scx_lavd) for Tiger Lake
+
+on:
+  workflow_dispatch:
+    inputs:
+      scx_ref:
+        description: "sched-ext/scx tag or branch (e.g. v1.1.5)"
+        required: true
+        default: "v1.1.5"
+        type: string
+      publish_release:
+        description: "Publish compiled scx_lavd binary to GitHub Release on f0x-exp"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-scx-lavd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Build scx_lavd inside ubuntu:26.04 container (-C target-cpu=tigerlake)
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          docker run --rm \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e SCX_REF="${{ inputs.scx_ref }}" \
+            -v "$GITHUB_WORKSPACE/out:/out" \
+            ubuntu:26.04 \
+            bash -euo pipefail -c '
+              apt-get update -qq
+              apt-get install -y --no-install-recommends \
+                build-essential clang-21 llvm-21 lld-21 libclang-21-dev pkg-config git curl ca-certificates \
+                libelf-dev libzstd-dev libseccomp-dev protobuf-compiler libbpf-dev zlib1g-dev
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              export PATH="/root/.cargo/bin:/usr/lib/llvm-21/bin:${PATH}"
+
+              git clone --depth=1 --branch "$SCX_REF" https://github.com/sched-ext/scx.git /tmp/scx
+              cd /tmp/scx
+              # Passing --target ensures RUSTFLAGS (-C target-cpu=tigerlake) applies ONLY to
+              # the target scx_lavd binary and NEVER to host build.rs scripts on the CI runner.
+              RUSTFLAGS="-C target-cpu=tigerlake" CLANG=clang-21 \
+                cargo build --release --target x86_64-unknown-linux-gnu -p scx_lavd
+              cp -v target/x86_64-unknown-linux-gnu/release/scx_lavd /out/scx_lavd
+              strip /out/scx_lavd || true
+              ls -lh /out/scx_lavd
+            '
+          ls -lh "$GITHUB_WORKSPACE/out/scx_lavd"
+
+      - name: Publish scx_lavd release
+        if: inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="scx-lavd-${{ inputs.scx_ref }}"
+          (cd "$GITHUB_WORKSPACE/out" && sha256sum scx_lavd > SHA256SUMS)
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$GITHUB_WORKSPACE/out/scx_lavd" "$GITHUB_WORKSPACE/out/SHA256SUMS" --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" "$GITHUB_WORKSPACE/out/scx_lavd" "$GITHUB_WORKSPACE/out/SHA256SUMS" \
+              --repo "${{ github.repository }}" \
+              --title "scx_lavd ${{ inputs.scx_ref }} (Tiger Lake)" \
+              --notes "Prebuilt \`scx_lavd\` (\`-C target-cpu=tigerlake\`, Ubuntu 26.04) for \`f0x-exp/sched/scx-lab\`."
+          fi

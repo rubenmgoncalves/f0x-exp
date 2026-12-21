@@ -1,0 +1,20 @@
+# Large local artifacts and scratch workspaces
+work/
+builds/
+*.perf.data
+*.perf.data.old
+*.deb
+*.zst
+*.tar.gz
+*.tar.xz
+vmlinux
+kernel/patches/raw/
+sched/epp-boost/target/
+sched/scx-lab/scx_lavd
+loader-sandbox/bench-mfixup
+benchmarks/bench-filemap-rcu
+benchmarks/bench-gup-mthp
+benchmarks/bench-alloc-mthp
+benchmarks/results/
+sched/scx-lab/SHA256SUMS
+LOCAL_NOTES.md

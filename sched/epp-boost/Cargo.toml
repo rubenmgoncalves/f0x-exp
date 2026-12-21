@@ -1,0 +1,12 @@
+[package]
+name = "f0x-epp-boost"
+version = "0.1.0"
+edition = "2024"
+description = "LPC-2026-inspired per-physical-core continuous dynamic EPP prototype for Intel Tiger Lake HWP"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
